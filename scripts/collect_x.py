@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Collect his X posts: one raw file per thread, posts in order.
 
-Discovery needs a twitterapi.io key (`TWITTERAPI_IO_KEY` in .env): it lists his posts
+Discovery uses SORSA_API_KEY from the environment if set (one billable request per page),
+otherwise TWITTERAPI_IO_KEY from the environment or .env. It lists his posts
 since the cut-off, groups his own replies to himself into threads, and excludes retweets
 and replies to other people (recorded in the queue with a reason). Post text always comes
 from the free fxtwitter API, which returns long posts in full and needs no key, so a
@@ -17,6 +18,7 @@ import json
 import os
 import sys
 import urllib.parse
+import urllib.request
 
 import rawstore as rs
 from rawstore import Skip
@@ -64,6 +66,27 @@ def fetch(ref, commit=None):
 def search(key, since):
     """Every post from:karpathy since `since` (ISO date), newest first."""
     ts = int(dt.datetime.fromisoformat(since).replace(tzinfo=dt.timezone.utc).timestamp())
+    sorsa = os.environ.get("SORSA_API_KEY", "").strip()
+    if sorsa:
+        body = {"query": f"from:{USER} since_time:{ts}", "order": "latest"}
+        seen = set()
+        while True:
+            req = urllib.request.Request(
+                "https://api.sorsa.io/v3/search-tweets", data=json.dumps(body).encode(),
+                headers={"ApiKey": sorsa, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as response:
+                page = json.load(response)
+            for t in page["tweets"]:
+                yield {"id": t["id"], "createdAt": t["created_at"],
+                       "conversationId": t.get("conversation_id_str"),
+                       "retweeted_tweet": t.get("retweeted_status"),
+                       "isReply": t.get("is_reply"),
+                       "inReplyToUsername": t.get("in_reply_to_username")}
+            cursor = page.get("next_cursor")
+            if not cursor or cursor in seen:
+                return
+            seen.add(cursor)
+            body["next_cursor"] = cursor
     query = urllib.parse.quote(f"from:{USER} since_time:{ts}")
     cursor = ""
     while True:
@@ -142,12 +165,12 @@ def main(argv=None):
     args = ap.parse_args(argv)
     q = rs.Queue()
     key = api_key()
-    if key:
+    if key or os.environ.get("SORSA_API_KEY", "").strip():
         discover(q, key, args)
         if not args.dry_run:
             q.save()
     else:
-        print("x: no TWITTERAPI_IO_KEY in .env; skipping discovery, fetching known posts only")
+        print("x: no TWITTERAPI_IO_KEY or SORSA_API_KEY; skipping discovery, fetching known posts only")
     return rs.collect(q, "x", fetch_item, args)
 
 
